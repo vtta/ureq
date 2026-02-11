@@ -210,3 +210,262 @@ impl fmt::Debug for UnixTransport {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod test {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::config::Config;
+    use crate::unversioned::resolver::DefaultResolver;
+    use crate::unversioned::transport::tcp::TcpConnector;
+    use crate::unversioned::transport::Connector;
+    use crate::Agent;
+
+    use super::UnixConnector;
+
+    struct TestUnixServer {
+        path: PathBuf,
+    }
+
+    impl TestUnixServer {
+        fn new() -> (Self, UnixListener) {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "ureq_test_{}_{}.sock",
+                std::process::id(),
+                count
+            ));
+            // Clean up any leftover socket from a previous run.
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).expect("bind unix listener");
+            (TestUnixServer { path }, listener)
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestUnixServer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn make_agent(socket_path: &Path) -> Agent {
+        let config = Config::builder().unix_socket(socket_path).build();
+        let connector = ().chain(UnixConnector::default()).chain(TcpConnector::default());
+        Agent::with_parts(config, connector, DefaultResolver::default())
+    }
+
+    fn serve_one(listener: &UnixListener, status: u16, body: &str) {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(&stream);
+        // Read headers, track Content-Length if present.
+        let mut content_length: usize = 0;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read line");
+            if line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(val) = lower.strip_prefix("content-length: ") {
+                content_length = val.trim().parse().unwrap_or(0);
+            }
+            if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                chunked = true;
+            }
+        }
+        // Drain request body if present.
+        if content_length > 0 {
+            let mut discard = vec![0u8; content_length];
+            std::io::Read::read_exact(&mut reader, &mut discard).expect("read body");
+        } else if chunked {
+            // Read chunked body until "0\r\n\r\n".
+            loop {
+                let mut size_line = String::new();
+                reader.read_line(&mut size_line).expect("read chunk size");
+                let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+                if size == 0 {
+                    // Read trailing \r\n.
+                    let mut end = String::new();
+                    reader.read_line(&mut end).expect("read chunk end");
+                    break;
+                }
+                let mut chunk = vec![0u8; size];
+                std::io::Read::read_exact(&mut reader, &mut chunk).expect("read chunk");
+                // Read trailing \r\n after chunk data.
+                let mut crlf = String::new();
+                reader.read_line(&mut crlf).expect("read chunk crlf");
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 {} OK\r\nContent-Length: {}\r\n\r\n{}",
+            status,
+            body.len(),
+            body,
+        );
+        let mut writer = reader.into_inner();
+        writer.write_all(response.as_bytes()).expect("write response");
+        writer.flush().expect("flush");
+    }
+
+    #[test]
+    fn test_unix_socket_get() {
+        let (server, listener) = TestUnixServer::new();
+        let handle = std::thread::spawn(move || {
+            serve_one(&listener, 200, "hello unix");
+        });
+
+        let agent = make_agent(server.path());
+        let response = agent.get("http://localhost/test").call().expect("call");
+
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().read_to_string().expect("read body");
+        assert_eq!(body, "hello unix");
+
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_unix_socket_post() {
+        let (server, listener) = TestUnixServer::new();
+        let handle = std::thread::spawn(move || {
+            serve_one(&listener, 200, "ok");
+        });
+
+        let agent = make_agent(server.path());
+        let response = agent
+            .post("http://localhost/test")
+            .send("request data")
+            .expect("call");
+
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().read_to_string().expect("read body");
+        assert_eq!(body, "ok");
+
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_unix_socket_nonexistent_path() {
+        let path = std::env::temp_dir().join("ureq_test_nonexistent.sock");
+        let agent = make_agent(&path);
+        let result = agent.get("http://localhost/test").call();
+
+        match result {
+            Err(crate::Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected Io NotFound error, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unix_socket_arbitrary_host() {
+        let (server, listener) = TestUnixServer::new();
+        let handle = std::thread::spawn(move || {
+            serve_one(&listener, 200, "ok");
+        });
+
+        let agent = make_agent(server.path());
+        let response = agent
+            .get("http://not-a-real-host.invalid/test")
+            .call()
+            .expect("call");
+
+        assert_eq!(response.status(), 200);
+
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_unix_socket_connection_pooling() {
+        let (server, listener) = TestUnixServer::new();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(&stream);
+            // Handle two HTTP requests on the same connection.
+            for body in &["first", "second"] {
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("read line");
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body,
+                );
+                let writer = reader.get_mut();
+                writer.write_all(response.as_bytes()).expect("write response");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let agent = make_agent(server.path());
+
+        let resp1 = agent.get("http://localhost/one").call().expect("first call");
+        assert_eq!(resp1.status(), 200);
+        let body1 = resp1.into_body().read_to_string().expect("read body 1");
+        assert_eq!(body1, "first");
+
+        // After consuming the first response, connection should be pooled.
+        assert_eq!(agent.pool_count(), 1);
+
+        let resp2 = agent.get("http://localhost/two").call().expect("second call");
+        assert_eq!(resp2.status(), 200);
+        let body2 = resp2.into_body().read_to_string().expect("read body 2");
+        assert_eq!(body2, "second");
+
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_unix_connector_passthrough() {
+        use crate::unversioned::resolver::Resolver;
+        use crate::unversioned::transport::{ConnectionDetails, NextTimeout};
+        use crate::unversioned::transport::time::{Duration, Instant};
+
+        let connector = UnixConnector::default();
+        let config = Config::builder().build();
+        let uri: crate::http::Uri = "http://localhost/test".parse().expect("parse uri");
+        let resolver = DefaultResolver::default();
+        let now = Instant::NotHappening;
+        let timeout = NextTimeout {
+            after: Duration::NotHappening,
+            reason: crate::Timeout::Global,
+        };
+        let details = ConnectionDetails {
+            uri: &uri,
+            addrs: resolver.empty(),
+            config: &config,
+            request_level: false,
+            resolver: &resolver,
+            now,
+            timeout,
+            current_time: std::sync::Arc::new(|| Instant::NotHappening),
+            run_connector: std::sync::Arc::new(|_| {
+                Err(crate::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "not implemented",
+                )))
+            }),
+        };
+
+        let result =
+            <UnixConnector as Connector<()>>::connect(&connector, &details, None);
+        match result {
+            Ok(None) => {} // expected: yields to next connector
+            other => panic!("expected Ok(None), got: {:?}", other),
+        }
+    }
+}
