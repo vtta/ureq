@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -153,6 +155,8 @@ pub struct Config {
     #[cfg(feature = "_tls")]
     tls_config: TlsConfig,
     proxy: Option<Proxy>,
+    #[cfg(unix)]
+    unix_socket: Option<Arc<PathBuf>>,
     no_delay: bool,
     max_redirects: u32,
     max_redirects_will_error: bool,
@@ -248,6 +252,35 @@ impl Config {
     /// Picked up from environment when using [`Config::default()`] or
     pub fn proxy(&self) -> Option<&Proxy> {
         self.proxy.as_ref()
+    }
+
+    /// Unix domain socket path to connect through.
+    ///
+    /// When set, all requests made through this agent will connect to the
+    /// specified Unix domain socket instead of making TCP connections.
+    /// The host in the URI is ignored for connection purposes but still
+    /// sent in the HTTP `Host` header.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(unix)]
+    /// # {
+    /// use ureq::Agent;
+    ///
+    /// let agent: Agent = Agent::config_builder()
+    ///     .unix_socket("/var/run/docker.sock")
+    ///     .build()
+    ///     .into();
+    ///
+    /// let response = agent.get("http://localhost/v1.40/version").call().unwrap();
+    /// # }
+    /// ```
+    ///
+    /// Defaults to `None`.
+    #[cfg(unix)]
+    pub fn unix_socket(&self) -> Option<&PathBuf> {
+        self.unix_socket.as_deref()
     }
 
     /// Disable Nagle's algorithm
@@ -470,6 +503,36 @@ impl<Scope: private::ConfigScope> ConfigBuilder<Scope> {
     /// [`Agent::new_with_defaults()`][crate::Agent::new_with_defaults].
     pub fn proxy(mut self, v: Option<Proxy>) -> Self {
         self.config().proxy = v;
+        self
+    }
+
+    /// Unix domain socket path to connect through.
+    ///
+    /// When set, all requests made through this agent will connect to the
+    /// specified Unix domain socket instead of making TCP connections.
+    /// The host in the URI is ignored for connection purposes but still
+    /// sent in the HTTP `Host` header.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(unix)]
+    /// # {
+    /// use ureq::Agent;
+    ///
+    /// let agent: Agent = Agent::config_builder()
+    ///     .unix_socket("/var/run/docker.sock")
+    ///     .build()
+    ///     .into();
+    ///
+    /// let response = agent.get("http://localhost/v1.40/version").call().unwrap();
+    /// # }
+    /// ```
+    ///
+    /// Defaults to `None`.
+    #[cfg(unix)]
+    pub fn unix_socket(mut self, v: impl Into<PathBuf>) -> Self {
+        self.config().unix_socket = Some(Arc::new(v.into()));
         self
     }
 
@@ -874,6 +937,8 @@ impl Default for Config {
             #[cfg(feature = "_tls")]
             tls_config: TlsConfig::default(),
             proxy: Proxy::try_from_env(),
+            #[cfg(unix)]
+            unix_socket: None,
             no_delay: true,
             max_redirects: 10,
             max_redirects_will_error: true,
@@ -950,8 +1015,12 @@ impl fmt::Debug for Config {
         dbg.field("http_status_as_error", &self.http_status_as_error)
             .field("https_only", &self.https_only)
             .field("ip_family", &self.ip_family)
-            .field("proxy", &self.proxy)
-            .field("no_delay", &self.no_delay)
+            .field("proxy", &self.proxy);
+
+        #[cfg(unix)]
+        dbg.field("unix_socket", &self.unix_socket);
+
+        dbg.field("no_delay", &self.no_delay)
             .field("max_redirects", &self.max_redirects)
             .field("redirect_auth_headers", &self.redirect_auth_headers)
             .field("save_redirect_history", &self.save_redirect_history)

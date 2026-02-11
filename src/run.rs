@@ -378,7 +378,14 @@ fn connect(
     // Tells if this host matches NO_PROXY
     let is_no_proxy = config.proxy().map(|p| p.is_no_proxy(uri)).unwrap_or(false);
 
-    let addrs = if is_no_proxy || !is_proxy || is_proxy_local_resolve {
+    #[cfg(unix)]
+    let is_unix_socket = config.unix_socket().is_some();
+    #[cfg(not(unix))]
+    let is_unix_socket = false;
+
+    let addrs = if is_unix_socket {
+        agent.resolver.empty()
+    } else if is_no_proxy || !is_proxy || is_proxy_local_resolve {
         agent
             .resolver
             .resolve(uri, config, timings.next_timeout(Timeout::Resolve))?

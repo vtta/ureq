@@ -53,6 +53,11 @@ mod test;
 #[cfg(feature = "_test")]
 pub use test::{set_handler, set_handler_cb};
 
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use self::unix::UnixConnector;
+
 #[cfg(feature = "socks-proxy")]
 mod socks;
 #[cfg(feature = "socks-proxy")]
@@ -322,18 +327,19 @@ pub trait Transport: Debug + Send + Sync + 'static {
     }
 }
 
-/// Default connector providing TCP sockets, TLS and SOCKS proxy.
+/// Default connector providing TCP sockets, Unix domain sockets, TLS and SOCKS proxy.
 ///
 /// This connector is the following chain:
 ///
-/// 1. [`SocksConnector`] to handle proxy settings if set.
-/// 2. [`TcpConnector`] to open a socket directly if a proxy is not used.
-/// 3. [`RustlsConnector`] which wraps the
-///    connection from 1 or 2 in TLS if the scheme is `https` and the
+/// 1. [`UnixConnector`] to handle unix domain socket connections (unix only).
+/// 2. [`SocksConnector`] to handle proxy settings if set.
+/// 3. [`TcpConnector`] to open a socket directly if a proxy is not used.
+/// 4. [`RustlsConnector`] which wraps the
+///    connection from 1, 2 or 3 in TLS if the scheme is `https` and the
 ///    [`TlsConfig`](crate::tls::TlsConfig) indicate we are using **rustls**.
 ///    This is the default TLS provider.
-/// 4. [`NativeTlsConnector`] which wraps
-///    the connection from 1 or 2 in TLS if the scheme is `https` and
+/// 5. [`NativeTlsConnector`] which wraps
+///    the connection from 1, 2 or 3 in TLS if the scheme is `https` and
 ///    [`TlsConfig`](crate::tls::TlsConfig) indicate we are using **native-tls**.
 ///
 #[derive(Debug)]
@@ -356,6 +362,10 @@ impl Default for DefaultConnector {
         // make requests to the internet.
         #[cfg(feature = "_test")]
         let inner = inner.chain(test::TestConnector);
+
+        // If a unix socket is configured, connect through it instead of TCP.
+        #[cfg(unix)]
+        let inner = inner.chain(UnixConnector::default());
 
         // If we are using socks-proxy, that takes precedence over TcpConnector.
         #[cfg(feature = "socks-proxy")]
